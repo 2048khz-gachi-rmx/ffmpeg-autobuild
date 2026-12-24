@@ -236,14 +236,16 @@ jobs:
             python3 python3-pip meson ninja-build cargo \
             libx11-dev libxext-dev
             
-      - name: Cache ffmpeg-build-script dependencies
-        uses: actions/cache@v4
+      - name: Restore ffmpeg-build-script dependencies
+        id: cache-deps
+        uses: actions/cache/restore@v4
         with:
           path: |
             ffmpeg-build-script/workspace
             ffmpeg-build-script/packages/*.done
           key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
           restore-keys: |
+            ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}-
             ffmpeg-build-script-${{ matrix.target }}-
             
       - name: Prepare FFmpeg ${{ needs.check.outputs.git-sha-short }} source snapshot
@@ -259,8 +261,18 @@ jobs:
           
       - name: Compile FFmpeg ${{ needs.check.outputs.git-sha-short }} using ffmpeg-build-script ${{ needs.check.outputs.linux-helper-git-sha-short }}
         working-directory: ffmpeg-build-script
-        run: ./build-ffmpeg --build --enable-gpl-and-non-free --full-static --ffmpeg-version=snapshot --skip-install
-        
+        run: |
+          for attempt in 1 2 3; do
+            if ./build-ffmpeg --build --enable-gpl-and-non-free --full-static --ffmpeg-version=snapshot --skip-install; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Build attempt $attempt failed; retrying remaining packages..."
+            sleep 30
+          done
+          
       - name: Verify FFmpeg binaries
         working-directory: ffmpeg-build-script/workspace/bin
         run: |
@@ -287,6 +299,24 @@ jobs:
             ffmpeg-build-script/workspace/bin/ffplay
           if-no-files-found: error
           retention-days: ${{ inputs.no_release && '0' || '1' }}
+          
+      - name: Save ffmpeg-build-script dependencies
+        if: success() && steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ffmpeg-build-script/workspace
+            ffmpeg-build-script/packages/*.done
+          key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
+          
+      - name: Save partial ffmpeg-build-script dependencies
+        if: failure() && steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ffmpeg-build-script/workspace
+            ffmpeg-build-script/packages/*.done
+          key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}-partial-${{ github.run_id }}
           
   archive-linux:
     permissions:
