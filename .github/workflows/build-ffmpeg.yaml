@@ -40,12 +40,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           
+      - name: Get ${{ vars.FBLH_REPOSITORY_OWNER || 'markus-perl' }}/ffmpeg-build-script latest commit
+        id: linux-ffmpeg-helper-info
+        run: |
+          git_owner=${{ vars.FBLH_REPOSITORY_OWNER || 'markus-perl' }}
+          git_sha=$(gh api repos/$git_owner/ffmpeg-build-script/commits/main -q .sha)
+          echo git-owner=$git_owner >> $GITHUB_OUTPUT
+          echo git-sha=$git_sha >> $GITHUB_OUTPUT
+          echo git-sha-short=${git_sha::7} >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          
       - name: Get ffmpeg-autobuild latest build
         id: ffmpeg-autobuild-info
         run: |
           tag_name=$(gh api repos/$GITHUB_REPOSITORY/releases/latest -q .tag_name)
-          echo git-sha=${tag_name:17:7} >> $GITHUB_OUTPUT
-          echo helper-git-sha=${tag_name:25:7} >> $GITHUB_OUTPUT
+          echo tag=$tag_name
+          if [[ "$tag_name" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{2}-([0-9a-f]{7})-([0-9a-f]{7})(-([0-9a-f]{7}))?$ ]]; then
+            echo git-sha=${BASH_REMATCH[1]} >> "$GITHUB_OUTPUT"
+            echo helper-git-sha=${BASH_REMATCH[2]} >> "$GITHUB_OUTPUT"
+            echo linux-helper-git-sha=${BASH_REMATCH[4]:-} >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected release tag format: $tag_name" >&2
+            exit 1
+          fi
         env:
           GITHUB_TOKEN: ${{ github.token }}
           
@@ -53,7 +71,8 @@ jobs:
         if: '! inputs.force_build'
         run: >
           [[ "${{ steps.ffmpeg-info.outputs.git-sha-short }}" != "${{ steps.ffmpeg-autobuild-info.outputs.git-sha }}" ]] ||
-          [[ "${{ steps.ffmpeg-helper-info.outputs.git-sha-short }}" != "${{ steps.ffmpeg-autobuild-info.outputs.helper-git-sha }}" ]]
+          [[ "${{ steps.ffmpeg-helper-info.outputs.git-sha-short }}" != "${{ steps.ffmpeg-autobuild-info.outputs.helper-git-sha }}" ]] ||
+          [[ "${{ steps.linux-ffmpeg-helper-info.outputs.git-sha-short }}" != "${{ steps.ffmpeg-autobuild-info.outputs.linux-helper-git-sha }}" ]]
           
     outputs:
       git-sha: ${{ steps.ffmpeg-info.outputs.git-sha }}
@@ -61,6 +80,9 @@ jobs:
       helper-git-owner: ${{ steps.ffmpeg-helper-info.outputs.git-owner }}
       helper-git-sha: ${{ steps.ffmpeg-helper-info.outputs.git-sha }}
       helper-git-sha-short: ${{ steps.ffmpeg-helper-info.outputs.git-sha-short }}
+      linux-helper-git-owner: ${{ steps.linux-ffmpeg-helper-info.outputs.git-owner }}
+      linux-helper-git-sha: ${{ steps.linux-ffmpeg-helper-info.outputs.git-sha }}
+      linux-helper-git-sha-short: ${{ steps.linux-ffmpeg-helper-info.outputs.git-sha-short }}
       
   build:
     needs: check
@@ -185,23 +207,158 @@ jobs:
           retention-days: ${{ inputs.no_release && '0' || '1' }}
           compression-level: 0
           
+  build-linux:
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux64
+            runner: ubuntu-24.04
+          - target: linuxarm64
+            runner: ubuntu-24.04-arm
+            
+    steps:
+      - name: Checkout ${{ needs.check.outputs.linux-helper-git-owner }}/ffmpeg-build-script
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.check.outputs.linux-helper-git-owner }}/ffmpeg-build-script
+          ref: ${{ needs.check.outputs.linux-helper-git-sha }}
+          persist-credentials: false
+          path: ffmpeg-build-script
+          
+      - name: Install APT dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl tar xz-utils bzip2 file \
+            python3 python3-pip meson ninja-build cargo \
+            libx11-dev libxext-dev
+            
+      - name: Cache ffmpeg-build-script dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ffmpeg-build-script/workspace
+            ffmpeg-build-script/packages/*.done
+          key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
+          restore-keys: |
+            ffmpeg-build-script-${{ matrix.target }}-
+            
+      - name: Prepare FFmpeg ${{ needs.check.outputs.git-sha-short }} source snapshot
+        env:
+          FFMPEG_SHA: ${{ needs.check.outputs.git-sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ffmpeg-src/FFmpeg-snapshot ffmpeg-build-script/packages
+          curl -fsSL "https://github.com/FFmpeg/FFmpeg/archive/${FFMPEG_SHA}.tar.gz" \
+            | tar -xz --strip-components=1 -C /tmp/ffmpeg-src/FFmpeg-snapshot
+          tar -C /tmp/ffmpeg-src -cjf ffmpeg-build-script/packages/FFmpeg-snapshot.tar.bz2 FFmpeg-snapshot
+          rm -rf /tmp/ffmpeg-src
+          
+      - name: Compile FFmpeg ${{ needs.check.outputs.git-sha-short }} using ffmpeg-build-script ${{ needs.check.outputs.linux-helper-git-sha-short }}
+        working-directory: ffmpeg-build-script
+        run: ./build-ffmpeg --build --enable-gpl-and-non-free --full-static --ffmpeg-version=snapshot --skip-install
+        
+      - name: Verify FFmpeg binaries
+        working-directory: ffmpeg-build-script/workspace/bin
+        run: |
+          set -euo pipefail
+          file ffmpeg ffprobe ffplay
+          for binary in ffmpeg ffprobe ffplay; do
+            if ldd "./$binary" >/dev/null 2>&1; then
+              echo "$binary is dynamically linked" >&2
+              ldd "./$binary"
+              exit 1
+            fi
+          done
+          ./ffmpeg -hide_banner -version
+          ./ffmpeg -hide_banner -buildconf
+          ./ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libfdk_aac
+          
+      - name: Upload FFmpeg binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-linux-${{ matrix.target }}
+          path: |
+            ffmpeg-build-script/workspace/bin/ffmpeg
+            ffmpeg-build-script/workspace/bin/ffprobe
+            ffmpeg-build-script/workspace/bin/ffplay
+          if-no-files-found: error
+          retention-days: ${{ inputs.no_release && '0' || '1' }}
+          
+  archive-linux:
+    permissions:
+      id-token: write
+      attestations: write
+    needs: [check, build-linux]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux64, linuxarm64]
+        
+    steps:
+      - name: Download FFmpeg binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: ffmpeg-linux-${{ matrix.target }}
+          path: dist
+          
+      - name: Create LICENSE
+        working-directory: dist
+        run: |
+          echo "This version of ffmpeg has nonfree parts compiled in." >> LICENSE
+          echo "Therefore it is not legally redistributable." >> LICENSE
+          
+      - name: Generate artifact attestation for FFmpeg binaries
+        if: '! inputs.no_release'
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/ff*
+          
+      - name: Create FFmpeg archive
+        run: tar -C dist -cJf ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz ffmpeg ffprobe ffplay LICENSE
+        
+      - name: Generate artifact attestation for FFmpeg archive
+        if: '! inputs.no_release'
+        uses: actions/attest@v4
+        with:
+          subject-path: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz
+          
+      - name: Upload FFmpeg archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-linux-archive-${{ matrix.target }}
+          path: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz
+          retention-days: ${{ inputs.no_release && '0' || '1' }}
+          compression-level: 0
+          
   release:
-    needs: [check, build, archive]
+    needs: [check, build, archive, build-linux, archive-linux]
     if: '! inputs.no_release'
     runs-on: ubuntu-slim
     steps:
-      - name: Download FFmpeg archives
+      - name: Download Windows FFmpeg archives
         uses: actions/download-artifact@v8
         with:
           pattern: ffmpeg-archive-*
           merge-multiple: true
           
+      - name: Download Linux FFmpeg archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ffmpeg-linux-archive-*
+          merge-multiple: true
+          
       - name: Release FFmpeg archives
         run: |
-          gh release create "${{ needs.build.outputs.date-time-after-tag }}-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.helper-git-sha-short }}" \
+          gh release create "${{ needs.build.outputs.date-time-after-tag }}-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.helper-git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}" \
           ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.helper-git-sha-short }}-{win64,win32}-nonfree.7z \
+          ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-{linux64,linuxarm64}-nonfree.tar.xz \
           -n "FFmpeg nonfree git-${{ needs.check.outputs.git-sha }} in ${{ needs.build.outputs.git-date }} built on ${{ needs.build.outputs.date-time-after }} started at ${{ needs.build.outputs.date-time-before }}
-          Using ${{ needs.check.outputs.helper-git-owner }}/ffmpeg-windows-build-helpers git-${{ needs.check.outputs.helper-git-sha }}" \
+          Using ${{ needs.check.outputs.helper-git-owner }}/ffmpeg-windows-build-helpers git-${{ needs.check.outputs.helper-git-sha }} and ${{ needs.check.outputs.linux-helper-git-owner }}/ffmpeg-build-script git-${{ needs.check.outputs.linux-helper-git-sha }}" \
           -t "${{ needs.build.outputs.date-time-after }} ${{ needs.check.outputs.git-sha-short }}"
         env:
           GITHUB_TOKEN: ${{ github.token }}

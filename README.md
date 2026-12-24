@@ -1,9 +1,9 @@
-# FFmpeg Latest Autobuilds for Windows
+# FFmpeg Latest Autobuilds for Windows and Linux
 ![Build FFmpeg](https://github.com/AnimMouse/ffmpeg-autobuild/workflows/Build%20FFmpeg/badge.svg)
 
 [FFmpeg](https://ffmpeg.org) latest nonfree git/snapshot/development/master/nightly builds with additional libraries/dependencies.
 
-[Downloads](https://github.com/AnimMouse/ffmpeg-autobuild/releases)
+[Downloads](https://github.com/2048khz-gachi-rmx/ffmpeg-autobuild/releases)
 
 ### Schedule
 At 11:07 on Sunday weekly or if someone starred this repository.
@@ -11,13 +11,12 @@ At 11:07 on Sunday weekly or if someone starred this repository.
 #### Release Retention Policy
 Release builds are kept for two years.
 
-ffmpeg, ffprobe, and ffplay are included.
+### Builds
 
-Nonfree builds with Fraunhofer FDK AAC (libfdk_aac) & DeckLink.
+All builds are static and include nonfree components.
 
-All builds are static.
-
-Powered by [ffmpeg-windows-build-helpers](https://github.com/rdp/ffmpeg-windows-build-helpers) script to cross compile for Windows on Linux.
+- **Windows** (`win64`, `win32`): ffmpeg, ffprobe, and ffplay. Nonfree builds with Fraunhofer FDK AAC (libfdk_aac) & DeckLink. Powered by [ffmpeg-windows-build-helpers](https://github.com/rdp/ffmpeg-windows-build-helpers).
+- **Linux** (`linux64`, `linuxarm64`): ffmpeg, ffprobe, and ffplay. Nonfree builds with Fraunhofer FDK AAC (libfdk_aac). Powered by [ffmpeg-build-script](https://github.com/markus-perl/ffmpeg-build-script).
 
 Uses [GitHub Actions](https://github.com/features/actions) to automatically compile FFmpeg.
 
