@@ -220,6 +220,12 @@ jobs:
             runner: ubuntu-24.04-arm
             
     steps:
+      - name: Checkout ffmpeg-autobuild
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: autobuild
+          
       - name: Checkout ${{ needs.check.outputs.linux-helper-git-owner }}/ffmpeg-build-script
         uses: actions/checkout@v7
         with:
@@ -228,11 +234,20 @@ jobs:
           persist-credentials: false
           path: ffmpeg-build-script
           
+      - name: Set up position-independent compiler wrappers
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pic-cc"
+          for name in cc gcc g++ c++; do
+            ln -sf "$GITHUB_WORKSPACE/autobuild/scripts/pic-cc-wrapper.sh" "$RUNNER_TEMP/pic-cc/$name"
+          done
+          echo "$RUNNER_TEMP/pic-cc" >> "$GITHUB_PATH"
+          
       - name: Install APT dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential curl tar xz-utils bzip2 file \
+            build-essential curl tar xz-utils bzip2 file patchelf \
             python3 python3-pip meson ninja-build cargo \
             libx11-dev libxext-dev
             
@@ -243,10 +258,10 @@ jobs:
           path: |
             ffmpeg-build-script/workspace
             ffmpeg-build-script/packages/*.done
-          key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
+          key: ffmpeg-build-script-pic-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
           restore-keys: |
-            ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}-
-            ffmpeg-build-script-${{ matrix.target }}-
+            ffmpeg-build-script-pic-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}-
+            ffmpeg-build-script-pic-${{ matrix.target }}-
             
       - name: Prepare FFmpeg ${{ needs.check.outputs.git-sha-short }} source snapshot
         env:
@@ -259,9 +274,10 @@ jobs:
           tar -C /tmp/ffmpeg-src -cjf ffmpeg-build-script/packages/FFmpeg-snapshot.tar.bz2 FFmpeg-snapshot
           rm -rf /tmp/ffmpeg-src
           
-      - name: Compile FFmpeg ${{ needs.check.outputs.git-sha-short }} using ffmpeg-build-script ${{ needs.check.outputs.linux-helper-git-sha-short }}
+      - name: Compile static FFmpeg ${{ needs.check.outputs.git-sha-short }} using ffmpeg-build-script ${{ needs.check.outputs.linux-helper-git-sha-short }}
         working-directory: ffmpeg-build-script
         run: |
+          export PATH="$RUNNER_TEMP/pic-cc:$PATH"
           for attempt in 1 2 3; do
             if ./build-ffmpeg --build --enable-gpl-and-non-free --full-static --ffmpeg-version=snapshot --skip-install; then
               exit 0
@@ -273,8 +289,15 @@ jobs:
             sleep 30
           done
           
-      - name: Verify FFmpeg binaries
-        working-directory: ffmpeg-build-script/workspace/bin
+      - name: Stage static FFmpeg binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist-static/bin
+          cp ffmpeg-build-script/workspace/bin/{ffmpeg,ffprobe,ffplay} dist-static/bin/
+          chmod 0755 dist-static/bin/*
+          
+      - name: Verify static FFmpeg binaries
+        working-directory: dist-static/bin
         run: |
           set -euo pipefail
           file ffmpeg ffprobe ffplay
@@ -287,16 +310,63 @@ jobs:
           done
           ./ffmpeg -hide_banner -version
           ./ffmpeg -hide_banner -buildconf
-          ./ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libfdk_aac
+          ./ffmpeg -hide_banner -encoders 2>/dev/null | grep -F libfdk_aac >/dev/null
           
-      - name: Upload FFmpeg binaries
+      - name: Build shared FFmpeg libraries and binaries
+        run: ./autobuild/scripts/build-shared-linux.sh "$PWD/ffmpeg-build-script" "$PWD/dist-shared"
+        
+      - name: Verify shared FFmpeg libraries and binaries
+        working-directory: dist-shared
+        run: |
+          set -euo pipefail
+          file bin/ffmpeg bin/ffprobe bin/ffplay
+          for binary in ffmpeg ffprobe ffplay; do
+            test -x "bin/$binary"
+            if ! ldd "bin/$binary" >/dev/null 2>&1; then
+              echo "$binary is not dynamically linked" >&2
+              exit 1
+            fi
+            ldd "bin/$binary"
+            if ldd "bin/$binary" | grep -q 'not found'; then
+              echo "$binary has unresolved shared libraries" >&2
+              exit 1
+            fi
+            if ! ldd "bin/$binary" | grep -F "libavcodec.so" | grep -F "$PWD/" >/dev/null; then
+              echo "$binary is not linked against the bundled libavcodec.so" >&2
+              ldd "bin/$binary"
+              exit 1
+            fi
+            readelf -d "bin/$binary" | grep -F '$ORIGIN/../lib' >/dev/null
+          done
+          for library in lib/*.so*; do
+            [ -L "$library" ] && continue
+            readelf -d "$library" | grep -F '$ORIGIN' >/dev/null
+          done
+          ./bin/ffmpeg -hide_banner -version
+          ./bin/ffmpeg -hide_banner -buildconf
+          ./bin/ffmpeg -hide_banner -buildconf | grep -F -- '--enable-shared' >/dev/null
+          ./bin/ffmpeg -hide_banner -buildconf | grep -F -- '--disable-static' >/dev/null
+          ./bin/ffmpeg -hide_banner -encoders 2>/dev/null | grep -F libfdk_aac >/dev/null
+          
+      - name: Stage shared FFmpeg files
+        run: tar --sort=name -C dist-shared -cf ffmpeg-linux-${{ matrix.target }}-shared.tar bin lib
+        
+      - name: Upload static FFmpeg binaries
         uses: actions/upload-artifact@v7
         with:
           name: ffmpeg-linux-${{ matrix.target }}
           path: |
-            ffmpeg-build-script/workspace/bin/ffmpeg
-            ffmpeg-build-script/workspace/bin/ffprobe
-            ffmpeg-build-script/workspace/bin/ffplay
+            dist-static/bin/ffmpeg
+            dist-static/bin/ffprobe
+            dist-static/bin/ffplay
+          if-no-files-found: error
+          retention-days: ${{ inputs.no_release && '0' || '1' }}
+          
+      - name: Upload shared FFmpeg staging archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-linux-${{ matrix.target }}-shared
+          path: ffmpeg-linux-${{ matrix.target }}-shared.tar
           if-no-files-found: error
           retention-days: ${{ inputs.no_release && '0' || '1' }}
           
@@ -307,7 +377,7 @@ jobs:
           path: |
             ffmpeg-build-script/workspace
             ffmpeg-build-script/packages/*.done
-          key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
+          key: ffmpeg-build-script-pic-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}
           
       - name: Save partial ffmpeg-build-script dependencies
         if: failure() && steps.cache-deps.outputs.cache-hit != 'true'
@@ -316,7 +386,7 @@ jobs:
           path: |
             ffmpeg-build-script/workspace
             ffmpeg-build-script/packages/*.done
-          key: ffmpeg-build-script-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}-partial-${{ github.run_id }}
+          key: ffmpeg-build-script-pic-${{ matrix.target }}-${{ needs.check.outputs.linux-helper-git-sha }}-partial-${{ github.run_id }}
           
   archive-linux:
     permissions:
@@ -327,14 +397,40 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux64, linuxarm64]
-        
+        include:
+          - target: linux64
+            variant: static
+            suffix: ''
+          - target: linux64
+            variant: shared
+            suffix: -shared
+          - target: linuxarm64
+            variant: static
+            suffix: ''
+          - target: linuxarm64
+            variant: shared
+            suffix: -shared
+            
     steps:
-      - name: Download FFmpeg binaries
+      - name: Download static FFmpeg binaries
+        if: matrix.variant == 'static'
         uses: actions/download-artifact@v8
         with:
           name: ffmpeg-linux-${{ matrix.target }}
-          path: dist
+          path: dist/bin
+          
+      - name: Download shared FFmpeg staging archive
+        if: matrix.variant == 'shared'
+        uses: actions/download-artifact@v8
+        with:
+          name: ffmpeg-linux-${{ matrix.target }}-shared
+          path: dist/staging
+          
+      - name: Extract shared FFmpeg files
+        if: matrix.variant == 'shared'
+        run: |
+          tar -C dist -xf "dist/staging/ffmpeg-linux-${{ matrix.target }}-shared.tar"
+          rm -rf dist/staging
           
       - name: Create LICENSE
         working-directory: dist
@@ -342,31 +438,179 @@ jobs:
           echo "This version of ffmpeg has nonfree parts compiled in." >> LICENSE
           echo "Therefore it is not legally redistributable." >> LICENSE
           
+      - name: Fix executable permissions
+        run: chmod 0755 dist/bin/ffmpeg dist/bin/ffprobe dist/bin/ffplay
+        
       - name: Generate artifact attestation for FFmpeg binaries
         if: '! inputs.no_release'
         uses: actions/attest@v4
         with:
-          subject-path: dist/ff*
+          subject-path: dist/bin/ff*
           
-      - name: Create FFmpeg archive
-        run: tar -C dist -cJf ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz ffmpeg ffprobe ffplay LICENSE
+      - name: Create static FFmpeg archive
+        if: matrix.variant == 'static'
+        env:
+          ARCHIVE: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz
+        run: tar -C dist -cJf "$ARCHIVE" bin LICENSE
+        
+      - name: Create shared FFmpeg archive
+        if: matrix.variant == 'shared'
+        env:
+          ARCHIVE: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree-shared.tar.xz
+        run: tar -C dist -cJf "$ARCHIVE" bin lib LICENSE
         
       - name: Generate artifact attestation for FFmpeg archive
         if: '! inputs.no_release'
         uses: actions/attest@v4
         with:
-          subject-path: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz
+          subject-path: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree${{ matrix.suffix }}.tar.xz
           
       - name: Upload FFmpeg archive
         uses: actions/upload-artifact@v7
         with:
-          name: ffmpeg-linux-archive-${{ matrix.target }}
-          path: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree.tar.xz
+          name: ffmpeg-linux-archive-${{ matrix.target }}${{ matrix.suffix }}
+          path: ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-${{ matrix.target }}-nonfree${{ matrix.suffix }}.tar.xz
           retention-days: ${{ inputs.no_release && '0' || '1' }}
           compression-level: 0
           
+  docker-linux:
+    permissions:
+      contents: read
+      packages: write
+    needs: [check, build-linux]
+    if: '! inputs.no_release'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux64
+            runner: ubuntu-24.04
+            variant: static
+            suffix: ''
+            arch_tag: linux64-nonfree
+          - target: linux64
+            runner: ubuntu-24.04
+            variant: shared
+            suffix: -shared
+            arch_tag: linux64-nonfree-shared
+          - target: linuxarm64
+            runner: ubuntu-24.04-arm
+            variant: static
+            suffix: ''
+            arch_tag: linuxarm64-nonfree
+          - target: linuxarm64
+            runner: ubuntu-24.04-arm
+            variant: shared
+            suffix: -shared
+            arch_tag: linuxarm64-nonfree-shared
+            
+    steps:
+      - name: Download static FFmpeg binaries
+        if: matrix.variant == 'static'
+        uses: actions/download-artifact@v8
+        with:
+          name: ffmpeg-linux-${{ matrix.target }}
+          path: ctx/rootfs/opt/ffmpeg/bin
+          
+      - name: Download shared FFmpeg staging archive
+        if: matrix.variant == 'shared'
+        uses: actions/download-artifact@v8
+        with:
+          name: ffmpeg-linux-${{ matrix.target }}-shared
+          path: downloads
+          
+      - name: Prepare Docker build context
+        run: |
+          set -euo pipefail
+          mkdir -p ctx/rootfs/opt/ffmpeg
+          if [ "${{ matrix.variant }}" = "shared" ]; then
+            tar -C ctx/rootfs/opt/ffmpeg -xf "downloads/ffmpeg-linux-${{ matrix.target }}-shared.tar"
+          fi
+          chmod 0755 ctx/rootfs/opt/ffmpeg/bin/*
+          cat > ctx/rootfs/opt/ffmpeg/LICENSE <<'EOF'
+          This version of ffmpeg has nonfree parts compiled in.
+          Therefore it is not legally redistributable.
+          EOF
+          if [ "${{ matrix.variant }}" = "shared" ]; then
+            BASE_IMAGE="ubuntu:24.04"
+          else
+            BASE_IMAGE="scratch"
+          fi
+          cat > ctx/Dockerfile <<EOF
+          FROM ${BASE_IMAGE}
+          LABEL org.opencontainers.image.source="https://github.com/${{ github.repository }}"
+          LABEL org.opencontainers.image.revision="${{ github.sha }}"
+          LABEL org.opencontainers.image.version="${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}"
+          LABEL org.opencontainers.image.title="FFmpeg nonfree (${{ matrix.target }}${{ matrix.suffix }})"
+          LABEL org.opencontainers.image.licenses="nonfree"
+          EOF
+          if [ "${{ matrix.variant }}" = "shared" ]; then
+            cat >> ctx/Dockerfile <<'EOF'
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends libxcb1 \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+          fi
+          cat >> ctx/Dockerfile <<'EOF'
+          COPY rootfs/opt/ffmpeg /opt/ffmpeg
+          ENV PATH="/opt/ffmpeg/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          EOF
+          if [ "${{ matrix.variant }}" = "static" ]; then
+            cat >> ctx/Dockerfile <<'EOF'
+          ENTRYPOINT ["/opt/ffmpeg/bin/ffmpeg"]
+          CMD ["-version"]
+          EOF
+          fi
+          find ctx -maxdepth 5 -printf '%M %p -> %l\n'
+          
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+          
+      - name: Build and push Docker image
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${{ matrix.arch_tag }}"
+          docker build -t "$IMAGE" -f ctx/Dockerfile ctx
+          docker push "$IMAGE"
+          
+  docker-linux-manifest:
+    permissions:
+      contents: read
+      packages: write
+    needs: [check, docker-linux]
+    if: '! inputs.no_release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+          
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        
+      - name: Create multi-arch image manifests
+        run: |
+          set -euo pipefail
+          REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}"
+          VERSION="${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}"
+          for suffix in "" "-shared"; do
+            docker buildx imagetools create \
+              -t "${REGISTRY}:${VERSION}-nonfree${suffix}" \
+              -t "${REGISTRY}:nonfree${suffix}" \
+              "${REGISTRY}:linux64-nonfree${suffix}" \
+              "${REGISTRY}:linuxarm64-nonfree${suffix}"
+          done
+          
   release:
-    needs: [check, build, archive, build-linux, archive-linux]
+    needs: [check, build, archive, build-linux, archive-linux, docker-linux, docker-linux-manifest]
     if: '! inputs.no_release'
     runs-on: ubuntu-slim
     steps:
@@ -387,6 +631,7 @@ jobs:
           gh release create "${{ needs.build.outputs.date-time-after-tag }}-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.helper-git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}" \
           ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.helper-git-sha-short }}-{win64,win32}-nonfree.7z \
           ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-{linux64,linuxarm64}-nonfree.tar.xz \
+          ffmpeg-${{ needs.check.outputs.git-sha-short }}-${{ needs.check.outputs.linux-helper-git-sha-short }}-{linux64,linuxarm64}-nonfree-shared.tar.xz \
           -n "FFmpeg nonfree git-${{ needs.check.outputs.git-sha }} in ${{ needs.build.outputs.git-date }} built on ${{ needs.build.outputs.date-time-after }} started at ${{ needs.build.outputs.date-time-before }}
           Using ${{ needs.check.outputs.helper-git-owner }}/ffmpeg-windows-build-helpers git-${{ needs.check.outputs.helper-git-sha }} and ${{ needs.check.outputs.linux-helper-git-owner }}/ffmpeg-build-script git-${{ needs.check.outputs.linux-helper-git-sha }}" \
           -t "${{ needs.build.outputs.date-time-after }} ${{ needs.check.outputs.git-sha-short }}"
